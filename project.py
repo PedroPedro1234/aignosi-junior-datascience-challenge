@@ -3109,6 +3109,64 @@ col05_air_std = df[air_cols[4]].resample('h').std()  # Flotation Column 05 Air F
 level_stds = df[level_cols].resample('h').std()
 level_stds.columns = [f'level_std_{c.split()[-2]}' for c in level_cols]  # e.g. level_std_01
 
+# ── Production-safe anomaly feature (causal rolling robust deviations) ───────
+# Replace the regime-dependent anomaly score with an online-compatible count
+# built only from information available up to time t.
+ONLINE_ANOMALY_COLS = [
+    'starch',
+    'amina',
+    'ore_flow',
+    'ore_ph',
+    'density',
+    'air_mean',
+    'level_mean',
+]
+ONLINE_WINDOW_HOURS = 72
+ONLINE_MIN_PERIODS = 24
+ONLINE_ROBUST_Z_THRESHOLD = 3.5
+_MAD_TO_SIGMA = 1.4826
+_MAD_FLOOR = 1e-9
+
+online_sensor_panel = pd.DataFrame({
+    'starch':     starch_hourly,
+    'amina':      amina_hourly,
+    'ore_flow':   ore_pulp_hourly,
+    'ore_ph':     ph_hourly,
+    'density':    hourly_density,
+    'air_mean':   air_mean_hourly,
+    'level_mean': level_mean_hourly,
+})
+
+online_flag_df = pd.DataFrame(index=online_sensor_panel.index)
+online_robust_z_df = pd.DataFrame(index=online_sensor_panel.index)
+
+for col in ONLINE_ANOMALY_COLS:
+    history = online_sensor_panel[col].shift(1)
+    rolling_med = history.rolling(
+        window=ONLINE_WINDOW_HOURS,
+        min_periods=ONLINE_MIN_PERIODS,
+    ).median()
+    rolling_mad = (history - rolling_med).abs().rolling(
+        window=ONLINE_WINDOW_HOURS,
+        min_periods=ONLINE_MIN_PERIODS,
+    ).median()
+    robust_scale = (_MAD_TO_SIGMA * rolling_mad).clip(lower=_MAD_FLOOR)
+    robust_z = (online_sensor_panel[col] - rolling_med).abs() / robust_scale
+
+    online_robust_z_df[f'{col}_robust_z'] = robust_z
+    online_flag_df[f'{col}_online_flag'] = (
+        robust_z > ONLINE_ROBUST_Z_THRESHOLD
+    ).fillna(False)
+
+online_n_flags = online_flag_df.sum(axis=1).astype(int)
+
+print("Production-safe anomaly feature built:")
+print(f"  Variables monitored : {len(ONLINE_ANOMALY_COLS)}")
+print(f"  Rolling window      : {ONLINE_WINDOW_HOURS} h")
+print(f"  Min history         : {ONLINE_MIN_PERIODS} h")
+print(f"  Robust-z threshold  : {ONLINE_ROBUST_Z_THRESHOLD}")
+print(f"  Mean online_n_flags : {online_n_flags.mean():.3f}")
+
 # ── Assemble base panel ───────────────────────────────────────────────────────
 feat = pd.DataFrame(index=target.loc[_P10_START:_P10_END].index)
 
@@ -3136,9 +3194,8 @@ feat['col04_air_std'] = col04_air_std
 feat['col05_air_std'] = col05_air_std
 feat = feat.join(level_stds)
 
-# Anomaly features
-feat['n_flags']          = outlier_df['n_flags']
-feat['is_process_event'] = (outlier_df['outlier_class'] == 'process_event').astype(int)
+# Production-safe anomaly feature
+feat['online_n_flags'] = online_n_flags
 
 print(f"Base panel: {feat.shape[0]} hours × {feat.shape[1]} columns")
 print(f"Date range: {feat.index[0]}  →  {feat.index[-1]}")
@@ -3360,7 +3417,7 @@ FLOTATION_V1_COLS = (
 BASE_COLS = [
     'silica_feed', 'sf_frozen',
     'starch', 'amina', 'ore_flow', 'ph', 'density',
-    'n_flags', 'is_process_event',
+    'online_n_flags',
     'iron_conc_t2', 'target_t2',
     'starch_lag1', 'amina_lag1',
     'regime_2', 'regime_3', 'regime_4', 'regime_5',
@@ -3374,7 +3431,7 @@ print("v1 feature count (excl. target):", len(FEATURE_COLS_V1))
 print("v2 feature count (excl. target):", len(BASE_COLS) + 6, " (BASE + 6 PC scores)")
 print(f"\nDimensionality reduction: {len(FLOTATION_V1_COLS)} flotation features (v1)"
       f" → 6 PC scores (v2), net −{len(FLOTATION_V1_COLS) - 6} cols")
-print("\nv1 flotation cols:", FLOTATION_V1_COLS)
+
 
 # %% [markdown]
 # ---
@@ -3728,620 +3785,496 @@ print("Modelling helpers defined.")
 
 # %% [markdown]
 # ---
-# ## Phase 11 — Step 3: Ridge regression — v1
-# Walk-forward CV on FEATURE_COLS_V1. Pipeline per fold:
-#   StandardScaler (fit on train) → Ridge(alpha) → predict on val.
-# Alpha grid search; best by mean val RMSE across folds.
+# ## Phase 11 — Step 3: Ridge stability feature selection
+# New feature-selection path:
+# - use one production-valid shared base feature set
+# - tune Ridge on that base via walk-forward CV
+# - measure coefficient stability across folds
+# - keep features that are consistently important across folds
 
 # %%
-ALPHA_GRID = [0.01, 0.1, 1, 10, 100, 1_000, 10_000]
+RIDGE_ALPHA_GRID = [0.01, 0.1, 1, 10, 100, 1_000, 10_000]
 
-best_alpha_v1 = ridge_alpha_search(FEATURE_COLS_V1, ALPHA_GRID, label='Ridge v1')
-ridge_per_fold(FEATURE_COLS_V1, best_alpha_v1, label='Ridge v1')
+REGIME_DUMMY_COLS = ['regime_2', 'regime_3', 'regime_4', 'regime_5']
+DROP_STABILITY_BASE_COLS = (
+    REGIME_DUMMY_COLS
+    + ['iron_conc_t2', 'silica_feed', 'sf_x_air', 'sf_x_level']
+    + ['ph_x_starch', 'ph_x_amina']
+)
 
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 4: Ridge regression — v2 (PCA flotation)
-# PCA on 14 individual column hourly means (7 air + 7 level), 6 components.
-# PCA is fit on training rows only per fold; applied to train+val.
-# Feature matrix: BASE_COLS (from feat_imputed) + 6 PC scores. No stds.
+FEATURE_COLS_RIDGE_STABILITY_BASE = [
+    c for c in FEATURE_COLS_V1 if c not in DROP_STABILITY_BASE_COLS
+]
 
-# %%
-N_PCA_COMPONENTS = 6
-
-# Pre-compute 14 individual column hourly means (not stored in feat)
-flotation_means_hourly = df[air_cols + level_cols].resample('h').mean()
-flotation_means_hourly = flotation_means_hourly.loc[_P10_START:_P10_END]
-# Align to clean row set (drops the 6 gap rows automatically)
-flotation_means_hourly = flotation_means_hourly.reindex(feat_base.index)
-
-print(f"flotation_means_hourly shape: {flotation_means_hourly.shape}")
-print(f"NaN in flotation means: {flotation_means_hourly.isna().sum().sum()}")
+print(f"Ridge stability base set: {len(FEATURE_COLS_RIDGE_STABILITY_BASE)} features")
+print(FEATURE_COLS_RIDGE_STABILITY_BASE)
 
 
-def _v2_fold_matrices(tr, vl, alpha):
-    """Per-fold v2 pipeline: train-only imputation + train-only PCA + Ridge."""
-    df_tr, df_vl = _impute_train_apply(
-        feat_base.loc[tr], feat_base.loc[vl], IMPUTE_COLS
-    )
-    base_tr  = df_tr[BASE_COLS].values
-    base_val = df_vl[BASE_COLS].values
-
-    pca = PCA(n_components=N_PCA_COMPONENTS, random_state=42)
-    pc_tr  = pca.fit_transform(flotation_means_hourly.loc[tr].values)
-    pc_val = pca.transform(flotation_means_hourly.loc[vl].values)
-
-    X_tr  = np.hstack([base_tr,  pc_tr])
-    X_val = np.hstack([base_val, pc_val])
-
-    y_tr  = y_full.loc[tr].values
-    y_val = y_full.loc[vl].values
-
-    scaler = StandardScaler()
-    X_tr_s  = scaler.fit_transform(X_tr)
-    X_val_s = scaler.transform(X_val)
-
-    preds = Ridge(alpha=alpha).fit(X_tr_s, y_tr).predict(X_val_s)
-    return y_val, preds
-
-
-# ── Alpha selection via CV ────────────────────────────────────────────────────
-alpha_rmse_v2 = {}
-for alpha in ALPHA_GRID:
+def _cv_rmse_for_ridge(feature_cols, alpha):
+    """Mean CV RMSE for Ridge(alpha) on a given feature set."""
     fold_rmses = []
     for fold in CV_FOLDS:
-        tr = fold['train_idx'].intersection(feat_base.index)
-        vl = fold['val_idx'].intersection(feat_base.index)
-        y_val, preds = _v2_fold_matrices(tr, vl, alpha)
+        *_, X_tr, y_tr, X_val, y_val = _fold_xy(fold, feature_cols)
+        preds = _fit_ridge(X_tr, y_tr, X_val, alpha)
         fold_rmses.append(np.sqrt(mean_squared_error(y_val, preds)))
-    alpha_rmse_v2[alpha] = np.mean(fold_rmses)
+    return float(np.mean(fold_rmses))
 
-best_alpha_v2 = min(alpha_rmse_v2, key=alpha_rmse_v2.get)
-print("Ridge v2 — alpha search:")
-for a, rmse in alpha_rmse_v2.items():
-    marker = " <-- best" if a == best_alpha_v2 else ""
-    print(f"  alpha={a:>8}  mean_val_RMSE={rmse:.4f}{marker}")
 
-# ── Per-fold evaluation at best alpha ────────────────────────────────────────
-print(f"\nRidge v2 — per-fold results (alpha={best_alpha_v2}):")
-for fold in CV_FOLDS:
-    tr = fold['train_idx'].intersection(feat_base.index)
-    vl = fold['val_idx'].intersection(feat_base.index)
-    y_val, preds = _v2_fold_matrices(tr, vl, best_alpha_v2)
-    evaluate(pd.Series(y_val), pd.Series(preds),
-             label=f"  Fold {fold['fold']} val")
+def tune_ridge(feature_cols, alpha_grid):
+    """Return best Ridge spec for a feature set."""
+    rows = []
+    for alpha in alpha_grid:
+        rows.append({'alpha': alpha, 'cv_rmse': _cv_rmse_for_ridge(feature_cols, alpha)})
+    search_df = pd.DataFrame(rows).sort_values('cv_rmse')
+    best = search_df.iloc[0].to_dict()
+    return {'alpha': best['alpha']}, float(best['cv_rmse']), search_df
 
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 5: Ridge holdout evaluation (R5)
-# Train on all R1–R4 rows in feat_imputed; evaluate on R5.
-# R5 rows from feat_imputed (imputation already applied; gap rows already dropped).
-# Best alpha from CV used for each variant.
 
-# %%
-# ── v1 holdout ────────────────────────────────────────────────────────────────
-print("── Ridge holdout results (R5: Aug 23 – Sep end) ──")
-preds_v1_holdout = ridge_holdout(FEATURE_COLS_V1, best_alpha_v1, label='Ridge v1 (holdout)')
+def ridge_holdout_metrics(feature_cols, alpha, label=''):
+    """Holdout metrics for Ridge(alpha) on a given feature set."""
+    X_tr, y_tr, X_ho = _train_holdout_xy(feature_cols)
+    preds = _fit_ridge(X_tr, y_tr, X_ho, alpha)
+    metrics = evaluate(y_holdout_aligned, preds, label=label)
+    return metrics, preds
 
-# ── v2 holdout ────────────────────────────────────────────────────────────────
-# Imputation fit on R1–R4 rows only; PCA fit on R1–R4 rows only.
-df_tr_h, df_tst_h = _impute_train_apply(
-    feat_base.loc[train_r1r4_idx], feat_base.loc[holdout_idx], IMPUTE_COLS
-)
-base_tr_h  = df_tr_h[BASE_COLS].values
-y_tr_h     = y_full.loc[train_r1r4_idx].values
-base_tst_h = df_tst_h[BASE_COLS].values
 
-flot_tr_h  = flotation_means_hourly.loc[train_r1r4_idx].values
-flot_tst_h = flotation_means_hourly.loc[holdout_idx].values
+def _sign_stability(coef_series):
+    """Share of non-zero fold coefficients matching the dominant sign."""
+    nz = coef_series[coef_series != 0]
+    if len(nz) == 0:
+        return 0.0
+    signs = np.sign(nz)
+    return float(signs.value_counts(normalize=True).iloc[0])
 
-pca_final = PCA(n_components=N_PCA_COMPONENTS, random_state=42)
-pc_tr_h   = pca_final.fit_transform(flot_tr_h)
-pc_tst_h  = pca_final.transform(flot_tst_h)
 
-X_tr_h2  = np.hstack([base_tr_h,  pc_tr_h])
-X_tst_h2 = np.hstack([base_tst_h, pc_tst_h])
+def ridge_stability_fit(feature_cols, alpha):
+    """Collect per-fold coefficients and validation metrics for Ridge(alpha)."""
+    coef_rows = []
+    metric_rows = []
 
-scaler_h2 = StandardScaler()
-X_tr_h2_s  = scaler_h2.fit_transform(X_tr_h2)
-X_tst_h2_s = scaler_h2.transform(X_tst_h2)
+    for fold in CV_FOLDS:
+        _, _, X_tr, y_tr, X_val, y_val = _fold_xy(fold, feature_cols)
+        sc = StandardScaler()
+        X_tr_s = sc.fit_transform(X_tr)
+        X_val_s = sc.transform(X_val)
 
-ridge_v2_final = Ridge(alpha=best_alpha_v2)
-ridge_v2_final.fit(X_tr_h2_s, y_tr_h)
-preds_v2_holdout = ridge_v2_final.predict(X_tst_h2_s)
+        mdl = Ridge(alpha=alpha)
+        mdl.fit(X_tr_s, y_tr)
+        preds = mdl.predict(X_val_s)
+        res = evaluate(y_val, preds, label=f"  Fold {fold['fold']} val")
 
-evaluate(y_holdout_aligned, pd.Series(preds_v2_holdout, index=holdout_idx),
-         label="  Ridge v2 (holdout)")
+        coef_rows.append(pd.Series(mdl.coef_, index=feature_cols, name=f"fold_{fold['fold']}"))
+        metric_rows.append({
+            'fold': fold['fold'],
+            'rmse': round(res['rmse'], 4),
+            'r2': round(res['r2'], 4),
+            'exc_recall_%': round(100 * res['exc_recall'], 2),
+            'within_0.5pp_%': round(100 * res['within_half'], 2),
+        })
 
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 6: Ridge v1 — residual diagnostics
-# Helpers (collect_cv_predictions, plot_diagnostics) defined in Step 2b.
+    coef_df = pd.DataFrame(coef_rows)
+    metrics_df = pd.DataFrame(metric_rows).set_index('fold')
+    return coef_df, metrics_df
 
-# %%
-cv_a, cv_p, cv_f, cv_i = collect_cv_predictions(FEATURE_COLS_V1, best_alpha_v1)
-plot_diagnostics(cv_a, cv_p, cv_f, cv_i,
-                 y_holdout_aligned.values, preds_v1_holdout,
-                 title='Ridge v1 — Residual diagnostics')
 
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 7: Ridge v1 + log-transform target
-# Fit on log1p(y), predict, then back-transform with expm1.
-# Addresses heteroscedasticity and right skew seen in Step 6 diagnostics.
-# Re-run alpha search with the same grid; compare CV metrics to untransformed v1.
+def ridge_stability_summary(coef_df, top_k=None, min_fold_share=0.75):
+    """Summarise coefficient stability and return selected features."""
+    if top_k is None:
+        top_k = max(1, int(np.ceil(coef_df.shape[1] * 0.5)))
 
-# %%
-ALPHA_GRID_LOG = [0.01, 0.1, 1, 10, 100, 1_000, 10_000]
+    abs_coef = coef_df.abs()
+    rank_df = abs_coef.rank(axis=1, ascending=False, method='min')
 
-best_alpha_log = ridge_alpha_search(FEATURE_COLS_V1, ALPHA_GRID_LOG,
-                                    transform='log', label='Ridge v1 log-transform')
-ridge_per_fold(FEATURE_COLS_V1, best_alpha_log, transform='log', label='Ridge v1 log')
+    summary_df = pd.DataFrame({
+        'mean_abs_coef': abs_coef.mean(axis=0),
+        'median_abs_coef': abs_coef.median(axis=0),
+        'mean_rank': rank_df.mean(axis=0),
+        'topk_fold_share': (rank_df <= top_k).mean(axis=0),
+        'sign_stability': coef_df.apply(_sign_stability, axis=0),
+    })
 
-print("\n── Holdout ──")
-preds_log_holdout = ridge_holdout(FEATURE_COLS_V1, best_alpha_log,
-                                  transform='log', label='Ridge v1 log (holdout)')
+    summary_df['selected'] = summary_df['topk_fold_share'] >= min_fold_share
+    if 'target_t2' in summary_df.index:
+        summary_df.loc['target_t2', 'selected'] = True
 
-# ── Diagnostics ───────────────────────────────────────────────────────────────
-cv_a_log, cv_p_log, cv_f_log, cv_i_log = collect_cv_predictions(
-    FEATURE_COLS_V1, best_alpha_log, transform='log'
-)
-plot_diagnostics(cv_a_log, cv_p_log, cv_f_log, cv_i_log,
-                 y_holdout_aligned.values, preds_log_holdout,
-                 title='Ridge v1 (log-transform) — Residual diagnostics')
+    summary_df = summary_df.sort_values(
+        by=['selected', 'topk_fold_share', 'mean_abs_coef'],
+        ascending=[False, False, False],
+    )
+    selected_cols = summary_df.index[summary_df['selected']].tolist()
+    return summary_df, selected_cols, top_k
+
 
 # %% [markdown]
 # ---
-# ## Phase 11 — Step 8: Feature importance from Ridge coefficients
-# Fit Ridge v1 (no transform, best alpha) on the full R1–R4 training set.
-# Coefficients are on standardised features → magnitudes are directly comparable.
-# Top predictors will inform which variables get quadratic / spline terms.
+# ## Phase 11 — Step 4: Tune Ridge on the shared production-valid base set
 
 # %%
-sc_imp = StandardScaler()
-ridge_imp = Ridge(alpha=best_alpha_v1)
-ridge_imp.fit(
-    sc_imp.fit_transform(feat_imputed.loc[train_r1r4_idx, FEATURE_COLS_V1].values),
-    y_full.loc[train_r1r4_idx].values
+ridge_base_spec, ridge_base_cv_rmse, ridge_alpha_search_df = tune_ridge(
+    FEATURE_COLS_RIDGE_STABILITY_BASE,
+    RIDGE_ALPHA_GRID,
 )
 
-coef_series = pd.Series(ridge_imp.coef_, index=FEATURE_COLS_V1).sort_values(key=abs, ascending=False)
+print("\nRidge base alpha search:")
+print(ridge_alpha_search_df.to_string(index=False))
+print(f"\nSelected alpha: {ridge_base_spec['alpha']}  |  mean CV RMSE={ridge_base_cv_rmse:.4f}")
 
-print("Ridge v1 — standardised coefficients, ranked by |coef|:")
-print(coef_series.to_string())
-
-fig, ax = plt.subplots(figsize=(9, 7))
-colors = ['#d62728' if c > 0 else '#1f77b4' for c in coef_series.values]
-ax.barh(coef_series.index[::-1], coef_series.values[::-1], color=colors[::-1])
-ax.axvline(0, color='k', linewidth=0.8)
-ax.set_xlabel('Standardised coefficient')
-ax.set_title('Ridge v1 feature importance — |coef| ranked')
-plt.tight_layout()
-plt.show()
-
-# NOTE — Step 9 (quadratic terms: target_t2², iron_conc_t2², n_flags², ph²) was
-# tested but did not improve CV RMSE or holdout metrics over the log-transform
-# baseline. Code removed; Ridge v1 remains the best Ridge variant.
 
 # %% [markdown]
 # ---
-# ## Phase 11 — Steps 10–11: EBM (Explainable Boosting Machine) — tested, removed
-# EBM (GAM with cyclic gradient boosting, interactions grid [0,5,10,15,20,25])
-# was evaluated on FEATURE_COLS_V1 using the same walk-forward CV setup.
-# Results: CV RMSE 0.918, holdout RMSE 0.880, R²=0.433, exceedance recall 53.7%
-# — underperformed Ridge v1 on recall and RF on average RMSE.
-# Root cause: regime non-stationarity + dominant autoregressive signal are nearly
-# linear; EBM's shape functions add capacity where the data does not require it.
-# Code removed; results documented in CLAUDE.md model comparison table.
-
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 12: Random Forest
-# Tree ensemble — handles non-linearity and interactions natively.
-# No scaling needed. Key hyperparameters: max_features (diversity between trees)
-# and min_samples_leaf (smoothness / overfitting control).
-# Grid: max_features × min_samples_leaf. n_estimators=300 for search, 500 final.
+# ## Phase 11 — Step 5: Fold-stability screen from Ridge coefficients
+# Selection rule:
+# - rank features by |coefficient| inside each walk-forward fold
+# - mark a feature as selected if it lands in the top half of features in at
+#   least 3 of the 4 folds
+# - always keep `target_t2`
 
 # %%
-# ── Hyperparameter grid search ────────────────────────────────────────────────
-param_grid_rf = {
-    'max_features':      [0.33, 0.5, 'sqrt'],
-    'min_samples_leaf':  [1, 3, 5],
-}
+print("\nRidge base set — per-fold validation metrics:")
+ridge_coef_df, ridge_fold_metrics_df = ridge_stability_fit(
+    FEATURE_COLS_RIDGE_STABILITY_BASE,
+    ridge_base_spec['alpha'],
+)
+print(ridge_fold_metrics_df.to_string())
 
-print("RF — hyperparameter grid search:")
-best_rf_rmse   = np.inf
-best_rf_params = {}
-rf_results     = []
+ridge_stability_df, FEATURE_COLS_RIDGE_STABLE, RIDGE_TOP_K = ridge_stability_summary(
+    ridge_coef_df,
+    top_k=max(1, int(np.ceil(len(FEATURE_COLS_RIDGE_STABILITY_BASE) * 0.5))),
+    min_fold_share=0.75,
+)
 
-for mf in param_grid_rf['max_features']:
-    for msl in param_grid_rf['min_samples_leaf']:
+print(f"\nRidge stability selection rule: top {RIDGE_TOP_K} by |coef| in >= 75% of folds")
+print("\n── Ridge stability summary ──")
+print(ridge_stability_df.to_string(float_format=lambda x: f'{x:.4f}'))
+
+print(f"\nSelected features ({len(FEATURE_COLS_RIDGE_STABLE)}):")
+print(FEATURE_COLS_RIDGE_STABLE)
+
+FEATURE_COLS_OPTIONAL_TREE_ADDONS = [
+    c for c in FEATURE_COLS_RIDGE_STABILITY_BASE if c not in FEATURE_COLS_RIDGE_STABLE
+]
+print(f"\nNot selected by Ridge stability ({len(FEATURE_COLS_OPTIONAL_TREE_ADDONS)}):")
+print(FEATURE_COLS_OPTIONAL_TREE_ADDONS)
+
+
+# %% [markdown]
+# ---
+# ## Phase 11 — Step 6: Sanity check — Ridge on base set vs Ridge-selected set
+# This is only to verify that the selected subset remains competitive before we
+# move on to final model retraining later.
+
+# %%
+ridge_base_holdout_metrics, _ = ridge_holdout_metrics(
+    FEATURE_COLS_RIDGE_STABILITY_BASE,
+    ridge_base_spec['alpha'],
+    label='  Ridge base set (holdout)',
+)
+
+ridge_selected_spec, ridge_selected_cv_rmse, ridge_selected_alpha_search_df = tune_ridge(
+    FEATURE_COLS_RIDGE_STABLE,
+    RIDGE_ALPHA_GRID,
+)
+print("\nRidge selected-set alpha search:")
+print(ridge_selected_alpha_search_df.to_string(index=False))
+
+ridge_selected_holdout_metrics, _ = ridge_holdout_metrics(
+    FEATURE_COLS_RIDGE_STABLE,
+    ridge_selected_spec['alpha'],
+    label='  Ridge selected set (holdout)',
+)
+
+ridge_stability_compare_df = pd.DataFrame([
+    {
+        'scenario': 'ridge_stability_base',
+        'n_features': len(FEATURE_COLS_RIDGE_STABILITY_BASE),
+        'alpha': ridge_base_spec['alpha'],
+        'cv_rmse': round(ridge_base_cv_rmse, 4),
+        'holdout_rmse': round(ridge_base_holdout_metrics['rmse'], 4),
+        'holdout_r2': round(ridge_base_holdout_metrics['r2'], 4),
+        'exc_recall_%': round(100 * ridge_base_holdout_metrics['exc_recall'], 2),
+        'within_0.5pp_%': round(100 * ridge_base_holdout_metrics['within_half'], 2),
+    },
+    {
+        'scenario': 'ridge_stability_selected',
+        'n_features': len(FEATURE_COLS_RIDGE_STABLE),
+        'alpha': ridge_selected_spec['alpha'],
+        'cv_rmse': round(ridge_selected_cv_rmse, 4),
+        'holdout_rmse': round(ridge_selected_holdout_metrics['rmse'], 4),
+        'holdout_r2': round(ridge_selected_holdout_metrics['r2'], 4),
+        'exc_recall_%': round(100 * ridge_selected_holdout_metrics['exc_recall'], 2),
+        'within_0.5pp_%': round(100 * ridge_selected_holdout_metrics['within_half'], 2),
+    },
+]).set_index('scenario')
+
+print("\n── Ridge stability: base vs selected set ──")
+print(ridge_stability_compare_df.to_string())
+
+
+# %% [markdown]
+# ---
+# ## Phase 11 — Step 7: Final model retraining on the Ridge-stable feature set
+# Freeze the selected compact subset and retrain Ridge, RF, and XGBoost on the
+# same columns for a fair final comparison.
+
+# %%
+FINAL_FEATURE_COLS = [c for c in FEATURE_COLS_RIDGE_STABLE if c != 'starch'] # 0.0004 and mean absolute holdout contribution of 0.0003, starch is effectively doing nothing in the final Ridge. This can happen because stability selection says “consistently present,” not necessarily “materially useful,” especially when correlated variables are around.
+print(f"\nFinal frozen feature set ({len(FINAL_FEATURE_COLS)} features):")
+print(FINAL_FEATURE_COLS)
+
+
+def tune_rf_final(feature_cols):
+    """Light RF tuning on the frozen final feature set."""
+    rf_final_grid = {
+        'max_depth': [None, 10],
+        'max_features': [0.5],
+        'min_samples_leaf': [5],
+        'weight_multiplier': [1, 2],
+    }
+
+    rows = []
+    for spec in itertools.product(
+        rf_final_grid['max_depth'],
+        rf_final_grid['max_features'],
+        rf_final_grid['min_samples_leaf'],
+        rf_final_grid['weight_multiplier'],
+    ):
+        spec = {
+            'max_depth': spec[0],
+            'max_features': spec[1],
+            'min_samples_leaf': spec[2],
+            'weight_multiplier': spec[3],
+        }
         fold_rmses = []
         for fold in CV_FOLDS:
-            *_, X_tr, y_tr, X_val, y_val = _fold_xy(fold, FEATURE_COLS_V1)
-            rf = RandomForestRegressor(
-                n_estimators=300, max_features=mf,
-                min_samples_leaf=msl, n_jobs=-1, random_state=42
+            *_, X_tr, y_tr, X_val, y_val = _fold_xy(fold, feature_cols)
+            mdl = RandomForestRegressor(
+                n_estimators=200,
+                random_state=42,
+                n_jobs=-1,
+                max_depth=spec['max_depth'],
+                max_features=spec['max_features'],
+                min_samples_leaf=spec['min_samples_leaf'],
             )
-            rf.fit(X_tr, y_tr)
-            fold_rmses.append(np.sqrt(mean_squared_error(y_val, rf.predict(X_val))))
+            if spec['weight_multiplier'] > 1:
+                sw = make_sample_weights(y_tr, EXCEEDANCE_THRESHOLD, spec['weight_multiplier'])
+                mdl.fit(X_tr, y_tr, sample_weight=sw)
+            else:
+                mdl.fit(X_tr, y_tr)
+            preds = mdl.predict(X_val)
+            fold_rmses.append(np.sqrt(mean_squared_error(y_val, preds)))
+        rows.append({**spec, 'cv_rmse': float(np.mean(fold_rmses))})
 
-        mean_rmse = np.mean(fold_rmses)
-        rf_results.append((mf, msl, mean_rmse))
-        marker = ' <-- best' if mean_rmse < best_rf_rmse else ''
-        if mean_rmse < best_rf_rmse:
-            best_rf_rmse   = mean_rmse
-            best_rf_params = dict(max_features=mf, min_samples_leaf=msl)
-        print(f"  max_features={str(mf):<6}  min_samples_leaf={msl}  "
-              f"mean_val_RMSE={mean_rmse:.4f}{marker}")
+    search_df = pd.DataFrame(rows).sort_values('cv_rmse')
+    best = search_df.iloc[0].to_dict()
+    best_max_depth = best['max_depth']
+    if pd.isna(best_max_depth):
+        best_max_depth = None
+    else:
+        best_max_depth = int(best_max_depth)
+    best_spec = {
+        'max_depth': best_max_depth,
+        'max_features': best['max_features'],
+        'min_samples_leaf': int(best['min_samples_leaf']),
+        'weight_multiplier': int(best['weight_multiplier']),
+    }
+    return best_spec, float(best['cv_rmse']), search_df
 
-print(f"\nBest params: {best_rf_params}")
 
-# ── Per-fold evaluation ───────────────────────────────────────────────────────
-rf_cv_actual, rf_cv_pred, rf_cv_folds, rf_cv_idx = tree_cv_per_fold(
-    FEATURE_COLS_V1,
-    lambda: RandomForestRegressor(n_estimators=300, n_jobs=-1, random_state=42, **best_rf_params),
-    header=f'RF — per-fold results {best_rf_params}:',
-)
+def rf_holdout_final(feature_cols, spec, label=''):
+    """Holdout metrics for final RF comparison."""
+    X_tr, y_tr, X_ho = _train_holdout_xy(feature_cols)
+    mdl = RandomForestRegressor(
+        n_estimators=300,
+        random_state=42,
+        n_jobs=-1,
+        max_depth=spec['max_depth'],
+        max_features=spec['max_features'],
+        min_samples_leaf=spec['min_samples_leaf'],
+    )
+    if spec['weight_multiplier'] > 1:
+        sw = make_sample_weights(y_tr, EXCEEDANCE_THRESHOLD, spec['weight_multiplier'])
+        mdl.fit(X_tr, y_tr, sample_weight=sw)
+    else:
+        mdl.fit(X_tr, y_tr)
+    preds = mdl.predict(X_ho)
+    metrics = evaluate(y_holdout_aligned, preds, label=label)
+    return metrics, preds
 
-# ── Holdout ───────────────────────────────────────────────────────────────────
-rf_final = RandomForestRegressor(n_estimators=500, n_jobs=-1, random_state=42, **best_rf_params)
-preds_rf_holdout = fit_predict_holdout(rf_final, FEATURE_COLS_V1)
-print("\n── Holdout ──")
-evaluate(y_holdout_aligned, pd.Series(preds_rf_holdout, index=holdout_idx),
-         label="  RF (holdout)")
 
-# ── Residual diagnostics ──────────────────────────────────────────────────────
-plot_diagnostics(rf_cv_actual, rf_cv_pred, rf_cv_folds, rf_cv_idx,
-                 y_holdout_aligned.values, preds_rf_holdout,
-                 title='RF — Residual diagnostics')
+def tune_xgb_final(feature_cols):
+    """Light XGBoost tuning on the frozen final feature set."""
+    xgb_final_grid = {
+        'n_estimators': [200],
+        'learning_rate': [0.1],
+        'max_depth': [3, 6],
+        'min_child_weight': [1],
+        'subsample': [0.8],
+        'colsample_bytree': [0.8],
+        'weight_multiplier': [1, 2],
+    }
 
-# ── Feature importances ───────────────────────────────────────────────────────
-imp_rf = pd.Series(rf_final.feature_importances_, index=FEATURE_COLS_V1).sort_values(ascending=False)
-print("\nRF — feature importances (mean decrease impurity, ranked):")
-print(imp_rf.to_string())
-
-fig, ax = plt.subplots(figsize=(9, 7))
-imp_rf[::-1].plot.barh(ax=ax, color='#2ca02c')
-ax.set_xlabel('Mean decrease impurity')
-ax.set_title('RF feature importances')
-plt.tight_layout()
-plt.show()
-
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 13: RF + sample weighting — tested, removed
-# Exceedance weight grid [2, 3, 5, 8] applied to hours where target > 3.5%.
-# Result: marginal +2–3 pp recall improvement at a small RMSE cost.
-# Not a structural fix — RF leaf averaging is the root cause of poor tail recall,
-# and upweighting alone cannot overcome it. Results in CLAUDE.md comparison table.
-# Code removed; max_depth search (Step 14) is the more productive axis to explore.
-
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 14: RF — joint grid over max_depth × exceedance weight
-# max_depth is the one dimension not yet explored. Fully grown trees can
-# memorise training-regime patterns that don't generalise forward.
-# Joint grid: max_depth=[10, 15, 20, None] × weight=[1, 2, 3, 5, 8].
-# max_features=0.5, min_samples_leaf=5 fixed from Step 12.
-# 12 combinations × 4 folds = 48 fits (300 trees each).
-
-# %%
-depth_grid  = [10, 15, 20, None]
-weight_grid2 = [1, 2, 3, 5, 8]
-
-print("RF — joint max_depth × weight grid search:")
-best_dw_rmse   = np.inf
-best_dw_params = {}
-dw_results     = []
-
-for md in depth_grid:
-    for w in weight_grid2:
+    rows = []
+    for spec in itertools.product(
+        xgb_final_grid['n_estimators'],
+        xgb_final_grid['learning_rate'],
+        xgb_final_grid['max_depth'],
+        xgb_final_grid['min_child_weight'],
+        xgb_final_grid['subsample'],
+        xgb_final_grid['colsample_bytree'],
+        xgb_final_grid['weight_multiplier'],
+    ):
+        spec = {
+            'n_estimators': spec[0],
+            'learning_rate': spec[1],
+            'max_depth': spec[2],
+            'min_child_weight': spec[3],
+            'subsample': spec[4],
+            'colsample_bytree': spec[5],
+            'weight_multiplier': spec[6],
+        }
         fold_rmses = []
         for fold in CV_FOLDS:
-            *_, X_tr, y_tr, X_val, y_val = _fold_xy(fold, FEATURE_COLS_V1)
-            sw = make_sample_weights(y_tr, EXCEEDANCE_THRESHOLD, w)
-            rf = RandomForestRegressor(
-                n_estimators=300, max_features=0.5, min_samples_leaf=5,
-                max_depth=md, n_jobs=-1, random_state=42
+            *_, X_tr, y_tr, X_val, y_val = _fold_xy(fold, feature_cols)
+            mdl = xgb.XGBRegressor(
+                objective='reg:squarederror',
+                tree_method='hist',
+                random_state=42,
+                n_jobs=-1,
+                n_estimators=spec['n_estimators'],
+                learning_rate=spec['learning_rate'],
+                max_depth=spec['max_depth'],
+                min_child_weight=spec['min_child_weight'],
+                subsample=spec['subsample'],
+                colsample_bytree=spec['colsample_bytree'],
             )
-            rf.fit(X_tr, y_tr, sample_weight=sw)
-            fold_rmses.append(np.sqrt(mean_squared_error(y_val, rf.predict(X_val))))
+            if spec['weight_multiplier'] > 1:
+                sw = make_sample_weights(y_tr, EXCEEDANCE_THRESHOLD, spec['weight_multiplier'])
+                mdl.fit(X_tr, y_tr, sample_weight=sw)
+            else:
+                mdl.fit(X_tr, y_tr)
+            preds = mdl.predict(X_val)
+            fold_rmses.append(np.sqrt(mean_squared_error(y_val, preds)))
+        rows.append({**spec, 'cv_rmse': float(np.mean(fold_rmses))})
 
-        mean_rmse = np.mean(fold_rmses)
-        dw_results.append((md, w, mean_rmse))
-        marker = ' <-- best' if mean_rmse < best_dw_rmse else ''
-        if mean_rmse < best_dw_rmse:
-            best_dw_rmse   = mean_rmse
-            best_dw_params = dict(max_depth=md, weight=w)
-        print(f"  max_depth={str(md):<5}  weight={w}  mean_val_RMSE={mean_rmse:.4f}{marker}")
+    search_df = pd.DataFrame(rows).sort_values('cv_rmse')
+    best = search_df.iloc[0].to_dict()
+    best_spec = {
+        'n_estimators': int(best['n_estimators']),
+        'learning_rate': best['learning_rate'],
+        'max_depth': int(best['max_depth']),
+        'min_child_weight': int(best['min_child_weight']),
+        'subsample': best['subsample'],
+        'colsample_bytree': best['colsample_bytree'],
+        'weight_multiplier': int(best['weight_multiplier']),
+    }
+    return best_spec, float(best['cv_rmse']), search_df
 
-print(f"\nBest: {best_dw_params}  CV RMSE={best_dw_rmse:.4f}")
 
-# ── Per-fold evaluation ───────────────────────────────────────────────────────
-best_md = best_dw_params['max_depth']
-best_w2 = best_dw_params['weight']
+def xgb_holdout_final(feature_cols, spec, label=''):
+    """Holdout metrics for final XGBoost comparison."""
+    X_tr, y_tr, X_ho = _train_holdout_xy(feature_cols)
+    mdl = xgb.XGBRegressor(
+        objective='reg:squarederror',
+        tree_method='hist',
+        random_state=42,
+        n_jobs=-1,
+        n_estimators=spec['n_estimators'],
+        learning_rate=spec['learning_rate'],
+        max_depth=spec['max_depth'],
+        min_child_weight=spec['min_child_weight'],
+        subsample=spec['subsample'],
+        colsample_bytree=spec['colsample_bytree'],
+    )
+    if spec['weight_multiplier'] > 1:
+        sw = make_sample_weights(y_tr, EXCEEDANCE_THRESHOLD, spec['weight_multiplier'])
+        mdl.fit(X_tr, y_tr, sample_weight=sw)
+    else:
+        mdl.fit(X_tr, y_tr)
+    preds = mdl.predict(X_ho)
+    metrics = evaluate(y_holdout_aligned, preds, label=label)
+    return metrics, preds
 
-rfdw_cv_actual, rfdw_cv_pred, rfdw_cv_folds, rfdw_cv_idx = tree_cv_per_fold(
-    FEATURE_COLS_V1,
-    lambda: RandomForestRegressor(
-        n_estimators=300, max_features=0.5, min_samples_leaf=5,
-        max_depth=best_md, n_jobs=-1, random_state=42
-    ),
-    weight=best_w2,
-    header=f'RF (max_depth={best_md}, weight={best_w2}) — per-fold results:',
+
+# ── Ridge final ───────────────────────────────────────────────────────────────
+ridge_final_spec, ridge_final_cv_rmse, ridge_final_alpha_search_df = tune_ridge(
+    FINAL_FEATURE_COLS,
+    RIDGE_ALPHA_GRID,
+)
+print("\nRidge final alpha search:")
+print(ridge_final_alpha_search_df.to_string(index=False))
+ridge_final_metrics, _ = ridge_holdout_metrics(
+    FINAL_FEATURE_COLS,
+    ridge_final_spec['alpha'],
+    label='  Ridge final (holdout)',
 )
 
-# ── Holdout ───────────────────────────────────────────────────────────────────
-sw_train_dw = make_sample_weights(y_full.loc[train_r1r4_idx].values, EXCEEDANCE_THRESHOLD, best_w2)
-rf_final_dw = RandomForestRegressor(
-    n_estimators=500, max_features=0.5, min_samples_leaf=5,
-    max_depth=best_md, n_jobs=-1, random_state=42
+# ── RF final ──────────────────────────────────────────────────────────────────
+rf_final_spec, rf_final_cv_rmse, rf_final_search_df = tune_rf_final(FINAL_FEATURE_COLS)
+print("\nRF final tuning search:")
+print(rf_final_search_df.to_string(index=False))
+rf_final_metrics, _ = rf_holdout_final(
+    FINAL_FEATURE_COLS,
+    rf_final_spec,
+    label='  RF final (holdout)',
 )
-preds_rfdw_holdout = fit_predict_holdout(rf_final_dw, FEATURE_COLS_V1, sample_weight=sw_train_dw)
-print("\n── Holdout ──")
-evaluate(y_holdout_aligned, pd.Series(preds_rfdw_holdout, index=holdout_idx),
-         label="  RF depth+weight (holdout)")
+
+# ── XGBoost final ─────────────────────────────────────────────────────────────
+xgb_final_spec, xgb_final_cv_rmse, xgb_final_search_df = tune_xgb_final(FINAL_FEATURE_COLS)
+print("\nXGBoost final tuning search:")
+print(xgb_final_search_df.to_string(index=False))
+xgb_final_metrics, _ = xgb_holdout_final(
+    FINAL_FEATURE_COLS,
+    xgb_final_spec,
+    label='  XGBoost final (holdout)',
+)
+
+final_model_compare_df = pd.DataFrame([
+    {
+        'model': 'Ridge',
+        'n_features': len(FINAL_FEATURE_COLS),
+        'cv_rmse': round(ridge_final_cv_rmse, 4),
+        'holdout_rmse': round(ridge_final_metrics['rmse'], 4),
+        'holdout_r2': round(ridge_final_metrics['r2'], 4),
+        'exc_recall_%': round(100 * ridge_final_metrics['exc_recall'], 2),
+        'within_0.5pp_%': round(100 * ridge_final_metrics['within_half'], 2),
+        'best_spec': str(ridge_final_spec),
+    },
+    {
+        'model': 'RF',
+        'n_features': len(FINAL_FEATURE_COLS),
+        'cv_rmse': round(rf_final_cv_rmse, 4),
+        'holdout_rmse': round(rf_final_metrics['rmse'], 4),
+        'holdout_r2': round(rf_final_metrics['r2'], 4),
+        'exc_recall_%': round(100 * rf_final_metrics['exc_recall'], 2),
+        'within_0.5pp_%': round(100 * rf_final_metrics['within_half'], 2),
+        'best_spec': str(rf_final_spec),
+    },
+    {
+        'model': 'XGBoost',
+        'n_features': len(FINAL_FEATURE_COLS),
+        'cv_rmse': round(xgb_final_cv_rmse, 4),
+        'holdout_rmse': round(xgb_final_metrics['rmse'], 4),
+        'holdout_r2': round(xgb_final_metrics['r2'], 4),
+        'exc_recall_%': round(100 * xgb_final_metrics['exc_recall'], 2),
+        'within_0.5pp_%': round(100 * xgb_final_metrics['within_half'], 2),
+        'best_spec': str(xgb_final_spec),
+    },
+]).set_index('model').sort_values(by=['holdout_rmse', 'exc_recall_%'], ascending=[True, False])
+
+print("\n── Final model comparison on Ridge-stable features ──")
+print(final_model_compare_df.to_string())
+
 
 # %% [markdown]
 # ---
-# ## Phase 11 — Step 15: SHAP values for best RF model (rf_final_dw)
-# TreeExplainer computes exact SHAP values for tree ensembles.
-# Computed on training set (R1–R4). Sample of 1,000 rows used for speed.
-# Output 1: beeswarm summary — direction (red=high feature value) + magnitude.
-# Output 2: mean |SHAP| bar chart — comparable to MDI but bias-corrected.
-# Together these answer: does each variable push silica up or down, and by how
-# much, consistent with domain expectations?
-
-# %%
-X_train_shap = feat_imputed.loc[train_r1r4_idx, FEATURE_COLS_V1]
-
-# Sample for speed — 1,000 rows is enough for stable SHAP estimates
-rng = np.random.default_rng(42)
-sample_idx = rng.choice(len(X_train_shap), size=min(1000, len(X_train_shap)), replace=False)
-X_shap_sample = X_train_shap.iloc[sample_idx]
-
-explainer   = shap.TreeExplainer(rf_final_dw)
-shap_values = explainer.shap_values(X_shap_sample)   # shape: (n_samples, n_features)
-
-shap_df = pd.DataFrame(shap_values, columns=FEATURE_COLS_V1)
-
-# ── Mean |SHAP| ranking ───────────────────────────────────────────────────────
-mean_abs_shap = shap_df.abs().mean().sort_values(ascending=False)
-print("RF — mean |SHAP| ranking (training sample):")
-print(mean_abs_shap.to_string())
-
-# ── Beeswarm summary plot ─────────────────────────────────────────────────────
-# Each dot = one sample. x-axis = SHAP value (+ pushes silica up, − pushes down).
-# Colour = feature value (red = high, blue = low).
-shap.summary_plot(
-    shap_values, X_shap_sample,
-    feature_names=FEATURE_COLS_V1,
-    show=True
-)
-
-# ── Mean |SHAP| bar chart ─────────────────────────────────────────────────────
-fig, ax = plt.subplots(figsize=(9, 7))
-mean_abs_shap[::-1].plot.barh(ax=ax, color='#2ca02c')
-ax.set_xlabel('Mean |SHAP value|')
-ax.set_title('RF — SHAP feature importance (mean |SHAP|)')
-plt.tight_layout()
-plt.show()
-
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 16: XGBoost
-# Motivation: RF leaf-averaging suppresses tail predictions — the p50 of a leaf
-# dominates, so genuine high-silica hours get pulled toward the leaf mean.
-# XGBoost's sequential residual boosting fits a new tree on each remaining
-# error, so rare high-silica hours (which leave large residuals) receive
-# proportionally more attention in every round.  Expected result: higher
-# exceedance recall at comparable or better RMSE versus the best RF.
-#
-# Grid search: coarse pass over learning_rate, max_depth, min_child_weight,
-# subsample, colsample_bytree.  Early stopping on the last CV fold prevents
-# overfitting the number of trees.  Best params then re-run across all 4 folds
-# for a reliable RMSE estimate, then evaluated on the R5 holdout.
-# Same feature set (FEATURE_COLS_V1) and sample weights as RF.
-
-# %%
-# ── Coarse grid ───────────────────────────────────────────────────────────────
-XGB_GRID = {
-    'learning_rate':    [0.05, 0.10],
-    'max_depth':        [3, 4, 6],
-    'min_child_weight': [1, 3, 5],
-    'subsample':        [0.7, 0.8],
-    'colsample_bytree': [0.8, 1.0],
-}
-
-best_xgb_rmse   = np.inf
-best_xgb_params = {}
-best_xgb_ntrees = 0
-
-print("XGBoost coarse grid search (all 4 folds, mean CV RMSE):")
-for lr in XGB_GRID['learning_rate']:
-    for md in XGB_GRID['max_depth']:
-        for mcw in XGB_GRID['min_child_weight']:
-            for subs in XGB_GRID['subsample']:
-                for cs in XGB_GRID['colsample_bytree']:
-                    fold_rmses  = []
-                    fold_ntrees = []
-                    for fold in CV_FOLDS:
-                        _, _, X_tr_f, y_tr_f, X_vl_f, y_vl_f = _fold_xy(fold, FEATURE_COLS_V1)
-                        sw_f = make_sample_weights(y_tr_f, EXCEEDANCE_THRESHOLD, 2)
-                        m = xgb.XGBRegressor(
-                            n_estimators=2000,
-                            learning_rate=lr,
-                            max_depth=md,
-                            min_child_weight=mcw,
-                            subsample=subs,
-                            colsample_bytree=cs,
-                            tree_method='hist',
-                            random_state=42,
-                            n_jobs=-1,
-                            early_stopping_rounds=50,
-                            eval_metric='rmse',
-                        )
-                        m.fit(X_tr_f, y_tr_f, sample_weight=sw_f,
-                              eval_set=[(X_vl_f, y_vl_f)], verbose=False)
-                        fold_rmses.append(np.sqrt(mean_squared_error(y_vl_f, m.predict(X_vl_f))))
-                        fold_ntrees.append(m.best_iteration + 1)
-                    mean_rmse   = float(np.mean(fold_rmses))
-                    mean_ntrees = int(np.mean(fold_ntrees))
-                    marker = ' <-- best' if mean_rmse < best_xgb_rmse else ''
-                    if mean_rmse < best_xgb_rmse:
-                        best_xgb_rmse   = mean_rmse
-                        best_xgb_params = dict(
-                            learning_rate=lr, max_depth=md, min_child_weight=mcw,
-                            subsample=subs, colsample_bytree=cs,
-                        )
-                        best_xgb_ntrees = mean_ntrees
-                    print(f"  lr={lr} depth={md} mcw={mcw} subs={subs} cs={cs}  "
-                          f"n_trees={mean_ntrees:>4}  mean_RMSE={mean_rmse:.4f}{marker}")
-
-print(f"\nBest params: {best_xgb_params}  n_trees={best_xgb_ntrees}  RMSE={best_xgb_rmse:.4f}")
-# Best params: {'learning_rate': 0.1, 'max_depth': 4, 'min_child_weight': 3, 'subsample': 0.7, 'colsample_bytree': 1.0}  n_trees=152  RMSE=0.8473
-# %%
-# Hardcode best params from grid search above so this cell can run independently
-best_xgb_params = {'learning_rate': 0.1, 'max_depth': 4, 'min_child_weight': 3, 'subsample': 0.7, 'colsample_bytree': 1.0}
-best_xgb_ntrees = 152
-
-# ── Per-fold evaluation ───────────────────────────────────────────────────────
-xgb_cv_actual, xgb_cv_pred, xgb_cv_folds, xgb_cv_idx = tree_cv_per_fold(
-    FEATURE_COLS_V1,
-    lambda: xgb.XGBRegressor(
-        n_estimators=best_xgb_ntrees, **best_xgb_params,
-        tree_method='hist', random_state=42, n_jobs=-1,
-    ),
-    weight=2,
-    header='XGBoost (best params) — per-fold results:',
-)
-print(f"\nXGBoost CV pooled RMSE: {np.sqrt(mean_squared_error(xgb_cv_actual, xgb_cv_pred)):.4f}")
-
-# ── Holdout ───────────────────────────────────────────────────────────────────
-sw_train_xgb = make_sample_weights(y_full.loc[train_r1r4_idx].values, EXCEEDANCE_THRESHOLD, 2)
-xgb_final = xgb.XGBRegressor(
-    n_estimators=best_xgb_ntrees, **best_xgb_params,
-    tree_method='hist', random_state=42, n_jobs=-1,
-)
-preds_xgb_holdout = fit_predict_holdout(xgb_final, FEATURE_COLS_V1, sample_weight=sw_train_xgb)
-print("\n── Holdout ──")
-evaluate(y_holdout_aligned, pd.Series(preds_xgb_holdout, index=holdout_idx),
-         label="  XGBoost (holdout)")
-
-# ── Diagnostics ───────────────────────────────────────────────────────────────
-plot_diagnostics(
-    xgb_cv_actual, xgb_cv_pred, xgb_cv_folds, xgb_cv_idx,
-    h_actual=y_holdout_aligned.values,
-    h_pred=preds_xgb_holdout,
-    title='XGBoost CV',
-)
-
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 17: RF vs XGBoost — with vs without regime dummies
-# Isolates the contribution of explicit regime encoding.
-# Both models use identical hyperparameters and weighting to their with-dummy
-# counterparts — only the feature set changes.
-# RF:  max_features=0.5, min_samples_leaf=5, max_depth=best_md, weight=best_w2
-# XGB: best_xgb_params, n_trees=best_xgb_ntrees, weight=2
-
-# %%
-REGIME_DUMMY_COLS   = ['regime_2', 'regime_3', 'regime_4', 'regime_5']
-FEATURE_COLS_TREE   = [c for c in FEATURE_COLS_V1 if c not in REGIME_DUMMY_COLS]
-
-print(f"FEATURE_COLS_TREE: {len(FEATURE_COLS_TREE)} features "
-      f"(FEATURE_COLS_V1 minus {len(REGIME_DUMMY_COLS)} regime dummies)\n")
-
-# ── RF without dummies ────────────────────────────────────────────────────────
-sw_train_nd = make_sample_weights(y_full.loc[train_r1r4_idx].values, EXCEEDANCE_THRESHOLD, best_w2)
-rf_nd = RandomForestRegressor(
-    n_estimators=500, max_features=0.5, min_samples_leaf=5,
-    max_depth=best_md, n_jobs=-1, random_state=42
-)
-preds_rf_nd_holdout = fit_predict_holdout(rf_nd, FEATURE_COLS_TREE, sample_weight=sw_train_nd)
-
-# ── XGBoost without dummies ───────────────────────────────────────────────────
-sw_train_xgb_nd = make_sample_weights(y_full.loc[train_r1r4_idx].values, EXCEEDANCE_THRESHOLD, 2)
-xgb_nd = xgb.XGBRegressor(
-    n_estimators=best_xgb_ntrees, **best_xgb_params,
-    tree_method='hist', random_state=42, n_jobs=-1,
-)
-preds_xgb_nd_holdout = fit_predict_holdout(xgb_nd, FEATURE_COLS_TREE, sample_weight=sw_train_xgb_nd)
-
-# ── Comparison table ──────────────────────────────────────────────────────────
-print("── Holdout comparison: with vs without regime dummies ──")
-evaluate(y_holdout_aligned, pd.Series(preds_rfdw_holdout,    index=holdout_idx), label="  RF  + dummies")
-evaluate(y_holdout_aligned, pd.Series(preds_rf_nd_holdout,   index=holdout_idx), label="  RF  - dummies")
-evaluate(y_holdout_aligned, pd.Series(preds_xgb_holdout,     index=holdout_idx), label="  XGB + dummies")
-evaluate(y_holdout_aligned, pd.Series(preds_xgb_nd_holdout,  index=holdout_idx), label="  XGB - dummies")
-
-# %% [markdown]
-# ---
-# ## Model selection for Q1–Q3: why RF is the primary production-valid model
-# Ridge (FEATURE_COLS_V1) includes four regime dummy variables (regime_2–5)
-# derived from known date boundaries identified during EDA. In production, those
-# boundaries are not known in advance — assigning a new observation to the
-# correct regime requires either a calendar (implausible for a live system) or
-# an online changepoint detector (a separate engineering component not built
-# here). This makes Ridge with regime dummies unsuitable as a standalone
-# production model.
-#
-# RF (FEATURE_COLS_TREE) explicitly excludes regime dummies and learns regime
-# structure implicitly from continuous features: starch setpoint transitions,
-# air flow step changes, and pH level shifts. These are all observable in real
-# time. RF is therefore the production-valid primary model for Q1–Q3.
-#
-# Ridge is retained as a controlled experiment (Steps 8, 18, 19) to show what
-# is achievable with explicit regime knowledge. It represents an upper-bound
-# reference, not a deployable baseline. Ridge could become production-valid if
-# paired with an online regime detector that classifies each hour into the
-# correct operating regime in real time — but that is out of scope here.
-
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 18: Q3 — predict without % Iron Concentrate (RF primary)
-# iron_conc_t2 is the second strongest predictor (SHAP ~14% of total signal).
-# This step quantifies how much performance is lost without it.
-# Primary comparison: RF with vs without iron_conc_t2 (both use FEATURE_COLS_TREE
-# — no regime dummies, production-valid feature set).
-
-# %%
-# RF drops both iron_conc_t2 and regime dummies (production-valid)
-FEATURE_COLS_RF_NO_IRON = [c for c in FEATURE_COLS_TREE if c != 'iron_conc_t2']
-
-print(f"FEATURE_COLS_RF_NO_IRON: {len(FEATURE_COLS_RF_NO_IRON)} features "
-      f"(FEATURE_COLS_TREE minus iron_conc_t2)\n")
-
-# ── RF without iron_conc_t2 ───────────────────────────────────────────────────
-rf_no_iron = RandomForestRegressor(
-    n_estimators=500, max_features=0.5, min_samples_leaf=5,
-    max_depth=best_md, n_jobs=-1, random_state=42
-)
-preds_rf_no_iron = fit_predict_holdout(rf_no_iron, FEATURE_COLS_RF_NO_IRON, sample_weight=sw_train_dw)
-
-# ── Comparison: RF with vs without iron_conc_t2 ───────────────────────────────
-print("── Q3: impact of removing iron_conc_t2 — RF (holdout R5) ──")
-evaluate(y_holdout_aligned, pd.Series(preds_rf_nd_holdout, index=holdout_idx), label="  RF + iron_conc_t2")
-evaluate(y_holdout_aligned, pd.Series(preds_rf_no_iron,    index=holdout_idx), label="  RF - iron_conc_t2")
-
-# %% [markdown]
-# ---
-# ## Phase 11 — Step 19: Q2 — multi-step-ahead horizon sweep (RF, production-valid)
-# Current setup predicts target[t] using features at t (sensors + t-2 lags).
-# This step asks: how far ahead can we predict while retaining useful accuracy?
-# For horizon h, we predict target[t+h] from the same features at t.
-# Lag features (target_t2, iron_conc_t2) represent what is known at t — they
-# do not change with h. As h grows, the AR signal weakens and RMSE rises.
-# RF only (FEATURE_COLS_TREE, no regime dummies) — the production-valid model.
-# Sweep h=0..6. h=0 must match existing holdout results (sanity check).
-# Reuses: _impute_train_apply, make_sample_weights.
+# ## Phase 11 — Step 8: Q2 — multi-step-ahead performance for the final Ridge
+# Evaluate the practical forecast horizon using the frozen final feature set and
+# the final Ridge hyperparameter selected above.
 
 # %%
 def horizon_holdout(h, feature_cols, train_predict_fn):
-    """Train on R1-R4, evaluate on R5 for h-step-ahead prediction.
-    train_predict_fn(X_tr, y_tr, X_ho) → predictions array."""
-    y_lead   = y_full.shift(-h)
+    """Train on R1-R4, evaluate on R5 for h-step-ahead prediction."""
+    y_lead = y_full.shift(-h)
     valid_tr = train_r1r4_idx[y_lead.loc[train_r1r4_idx].notna()]
     valid_ho = holdout_idx[y_lead.loc[holdout_idx].notna()]
     df_tr, df_ho = _impute_train_apply(
@@ -4355,91 +4288,61 @@ def horizon_holdout(h, feature_cols, train_predict_fn):
     return y_ho, preds, valid_ho
 
 
-def _rf_tp(X_tr, y_tr, X_ho):
-    sw = make_sample_weights(y_tr, EXCEEDANCE_THRESHOLD, best_w2)
-    m  = RandomForestRegressor(
-        n_estimators=500, max_features=0.5, min_samples_leaf=5,
-        max_depth=best_md, n_jobs=-1, random_state=42
-    )
-    m.fit(X_tr, y_tr, sample_weight=sw)
-    return m.predict(X_ho)
+def _ridge_tp_final(X_tr, y_tr, X_ho):
+    """Predict with the frozen final Ridge spec."""
+    return _fit_ridge(X_tr, y_tr, X_ho, ridge_final_spec['alpha'])
 
 
 HORIZONS = list(range(7))   # h = 0 … 6
-horizon_rows = []
+ridge_horizon_rows = []
 
-print(f"{'h':>3}  {'RF RMSE':>9}  {'RF R²':>7}  {'RF Exc%':>9}")
-print("-" * 35)
+print(f"{'h':>3}  {'Ridge RMSE':>12}  {'Ridge R²':>9}  {'Ridge Exc%':>12}")
+print("-" * 42)
 
 for h in HORIZONS:
-    y_rf, p_rf, idx_rf = horizon_holdout(h, FEATURE_COLS_TREE, _rf_tp)
+    y_rg, p_rg, _ = horizon_holdout(h, FINAL_FEATURE_COLS, _ridge_tp_final)
 
-    rmse_rf = np.sqrt(mean_squared_error(y_rf, p_rf))
-    r2_rf   = 1 - np.sum((y_rf - p_rf)**2) / np.sum((y_rf - np.mean(y_rf))**2)
-    exc_rf  = np.mean((p_rf > EXCEEDANCE_THRESHOLD) & (y_rf > EXCEEDANCE_THRESHOLD)) \
-              / max(np.mean(y_rf > EXCEEDANCE_THRESHOLD), 1e-9)
+    rmse_rg = np.sqrt(mean_squared_error(y_rg, p_rg))
+    r2_rg   = 1 - np.sum((y_rg - p_rg)**2) / np.sum((y_rg - np.mean(y_rg))**2)
+    exc_rg  = np.mean((p_rg > EXCEEDANCE_THRESHOLD) & (y_rg > EXCEEDANCE_THRESHOLD)) \
+              / max(np.mean(y_rg > EXCEEDANCE_THRESHOLD), 1e-9)
 
-    print(f"{h:>3}  {rmse_rf:>9.4f}  {r2_rf:>7.4f}  {exc_rf*100:>8.2f}%")
-    horizon_rows.append(dict(h=h, rmse_rf=rmse_rf, r2_rf=r2_rf, exc_rf=exc_rf))
+    print(f"{h:>3}  {rmse_rg:>12.4f}  {r2_rg:>9.4f}  {exc_rg*100:>11.2f}%")
+    ridge_horizon_rows.append(dict(h=h, rmse_ridge=rmse_rg, r2_ridge=r2_rg, exc_ridge=exc_rg))
 
-horizon_df = pd.DataFrame(horizon_rows).set_index('h')
+ridge_horizon_df = pd.DataFrame(ridge_horizon_rows).set_index('h')
 
-# ── Plot ──────────────────────────────────────────────────────────────────────
 fig, axes = plt.subplots(1, 2, figsize=(10, 4))
 
-axes[0].plot(horizon_df.index, horizon_df['rmse_rf'], marker='s', color='tab:orange', label='RF')
+axes[0].plot(ridge_horizon_df.index, ridge_horizon_df['rmse_ridge'],
+             marker='o', color='tab:blue', label='Final Ridge')
 axes[0].set_xlabel('Prediction horizon (hours ahead)')
 axes[0].set_ylabel('Holdout RMSE')
 axes[0].set_title('RMSE vs horizon')
 axes[0].legend()
 axes[0].grid(True, alpha=0.3)
 
-axes[1].plot(horizon_df.index, horizon_df['exc_rf'] * 100, marker='s', color='tab:orange', label='RF')
+axes[1].plot(ridge_horizon_df.index, ridge_horizon_df['exc_ridge'] * 100,
+             marker='o', color='tab:blue', label='Final Ridge')
 axes[1].set_xlabel('Prediction horizon (hours ahead)')
 axes[1].set_ylabel('Exceedance recall (%)')
 axes[1].set_title('Exceedance recall vs horizon')
 axes[1].legend()
 axes[1].grid(True, alpha=0.3)
 
-plt.suptitle('Q2 — RF multi-step-ahead performance (production-valid)', fontsize=12)
+plt.suptitle('Q2 — Final Ridge multi-step-ahead performance', fontsize=12)
 plt.tight_layout()
 plt.show()
 
+
 # %% [markdown]
 # ---
-# ## Phase 11 — Step 20: Q1 — can we predict % Silica every minute?
-# Ground truth is measured hourly only. "Every minute" means the soft sensor
-# outputs an updated prediction as new 20s sensor readings arrive, without
-# waiting for the hour to close.
-#
-# Approach: rolling-window deployment (no retraining).
-# At each minute t: trailing 60-min mean/std for all sensor features;
-# hourly-only features (lab lags, anomaly flags, silica_feed) forward-filled
-# from the last closed hour. The existing RF sees an hourly-style feature
-# vector at every minute — no architecture change required.
-#
-# Feature set: FEATURE_COLS_RF_NO_IRON (no iron_conc_t2, no regime dummies).
-# This is the production-valid set established in Step 18.
-#
-# target_t2 leakage check: feat['target_t2'] = target.shift(2), i.e. the lab
-# result from 2 hours ago. Forward-filling to the 1-min index gives every
-# minute within hour H the value target[H-2], which is always available in
-# real time (2h old, well past the 1h40min lab pipeline). No leakage.
-#
-# Option B (5-min rolling window, retrained) was tested and discarded.
-# Root cause: the target is an hourly lab measurement — one value per 60 rows.
-# A 5-min window produces features with much shorter temporal support than
-# the label they are trying to predict; the features become too noisy and too
-# local relative to a target that is already smoothed and aggregated over an
-# hour. Hourly-aggregated RMSE degraded from 0.853 to 0.884 vs Option A.
-#
-# Evaluation:
-#   Minute-level : each minute's prediction vs the hourly target repeated 60×
-#   Hourly-agg'd : mean of 60 per-minute predictions vs hourly target
+# ## Phase 11 — Step 9: Q1 — minute-updated soft sensor for the final Ridge
+# Reuse the hourly-trained final Ridge model at 1-minute frequency by computing
+# rolling 60-minute sensor summaries and forward-filling hourly-safe features.
 
 # %%
-# ── 1. Resample raw data to 1-min ─────────────────────────────────────────────
-df_1min     = df.resample('1min').mean().loc[_P10_START:_P10_END]
+df_1min = df.resample('1min').mean().loc[_P10_START:_P10_END]
 target_1min = target.reindex(df_1min.index, method='ffill')
 
 print(f"1-min grid: {len(df_1min):,} rows  "
@@ -4447,104 +4350,105 @@ print(f"1-min grid: {len(df_1min):,} rows  "
 ho_start = feat_holdout.index[0]
 print(f"Holdout (R5) rows: {(df_1min.index >= ho_start).sum():,}")
 
-# ── 2. Feature construction helper ────────────────────────────────────────────
-# iron_conc_t2 excluded (not in FEATURE_COLS_RF_NO_IRON)
-_HOURLY_FFILL = ['silica_feed', 'sf_frozen', 'n_flags', 'is_process_event',
+_HOURLY_FFILL = ['sf_frozen', 'online_n_flags',
                  'target_t2', 'starch_lag1', 'amina_lag1']
 
 
 def _build_1min_feat(win_std='60min'):
-    """Build 1-min feature matrix matching FEATURE_COLS_RF_NO_IRON.
-    Sensor means use a trailing 60-min window (same temporal support as the
-    hourly model). Stds also use 60-min (need a meaningful sample size).
-    Hourly-only features are forward-filled from the last closed hour."""
+    """Build a 1-min feature frame for the frozen final Ridge feature set."""
     f = pd.DataFrame(index=df_1min.index)
 
-    # Sensor means — trailing 60-min window
-    f['starch']    = df_1min['Starch Flow'].rolling('60min').mean()
-    f['amina']     = df_1min['Amina Flow'].rolling('60min').mean()
-    f['ore_flow']  = df_1min['Ore Pulp Flow'].rolling('60min').mean()
-    f['ph']        = df_1min['Ore Pulp pH'].rolling('60min').mean()
-    f['density']   = df_1min['Ore Pulp Density'].rolling('60min').mean()
-    f['air_mean']  = df_1min[air_cols].rolling('60min').mean().mean(axis=1)
-    f['level_mean']= df_1min[level_cols].rolling('60min').mean().mean(axis=1)
+    # Build only the features used by the frozen final model so Q1 exactly
+    # mirrors the deployed Ridge specification.
+    rolling_mean_map = {
+        'starch': 'Starch Flow',
+        'amina': 'Amina Flow',
+        'ore_flow': 'Ore Pulp Flow',
+        'ph': 'Ore Pulp pH',
+        'density': 'Ore Pulp Density',
+    }
+    for feat_col, raw_col in rolling_mean_map.items():
+        if feat_col in FINAL_FEATURE_COLS:
+            f[feat_col] = df_1min[raw_col].rolling('60min').mean()
 
-    # Sensor stds
-    f['col04_air_std'] = df_1min[air_cols[3]].rolling(win_std).std()
-    f['col05_air_std'] = df_1min[air_cols[4]].rolling(win_std).std()
-    for col in level_cols:
-        cname = f'level_std_{col.split()[-2]}'
-        f[cname] = df_1min[col].rolling(win_std).std()
+    if 'air_mean' in FINAL_FEATURE_COLS:
+        f['air_mean'] = df_1min[air_cols].rolling('60min').mean().mean(axis=1)
+    if 'level_mean' in FINAL_FEATURE_COLS:
+        f['level_mean'] = df_1min[level_cols].rolling('60min').mean().mean(axis=1)
+    if 'col04_air_std' in FINAL_FEATURE_COLS:
+        f['col04_air_std'] = df_1min[air_cols[3]].rolling(win_std).std()
+    if 'col05_air_std' in FINAL_FEATURE_COLS:
+        f['col05_air_std'] = df_1min[air_cols[4]].rolling(win_std).std()
 
-    # Hourly-only features: forward-fill from last closed hour
-    h_joined = feat[_HOURLY_FFILL].reindex(f.index, method='ffill')
-    for col in _HOURLY_FFILL:
-        f[col] = h_joined[col]
+    level_std_map = {
+        f'level_std_{col.split()[-2]}': col
+        for col in level_cols
+    }
+    for feat_col, raw_col in level_std_map.items():
+        if feat_col in FINAL_FEATURE_COLS:
+            f[feat_col] = df_1min[raw_col].rolling(win_std).std()
 
-    # Interaction terms
-    f['ph_x_starch'] = f['ph']          * f['starch']
-    f['ph_x_amina']  = f['ph']          * f['amina']
-    f['sf_x_air']    = f['silica_feed'] * f['air_mean']
-    f['sf_x_level']  = f['silica_feed'] * f['level_mean']
+    # Hourly-safe engineered features are carried forward from the latest
+    # closed hourly feature row.
+    hourly_needed = [c for c in FINAL_FEATURE_COLS if c in _HOURLY_FFILL]
+    if hourly_needed:
+        h_joined = feat[hourly_needed].reindex(f.index, method='ffill')
+        for col in hourly_needed:
+            f[col] = h_joined[col]
 
     return f
 
 
-# ── 3. Build features and restrict to R5 holdout ──────────────────────────────
-feat_1min_A = _build_1min_feat()
+feat_1min_final = _build_1min_feat()
+feat_final_ho = feat_1min_final.loc[ho_start:, FINAL_FEATURE_COLS].dropna()
+target_final_ho = target_1min.reindex(feat_final_ho.index)
 
-feat_A_ho   = feat_1min_A.loc[ho_start:, FEATURE_COLS_RF_NO_IRON].dropna()
-target_A_ho = target_1min.reindex(feat_A_ho.index)
-
-# ── 4. Retrain RF (no iron_conc_t2, no regime dummies) on R1-R4 ───────────────
-_df_tr_A, _ = _impute_train_apply(
+_df_tr_final, _ = _impute_train_apply(
     feat_base.loc[train_r1r4_idx], feat_base.loc[holdout_idx], IMPUTE_COLS
 )
-_sw_A = make_sample_weights(y_full.loc[train_r1r4_idx].values, EXCEEDANCE_THRESHOLD, best_w2)
-_rf_A = RandomForestRegressor(
-    n_estimators=500, max_features=0.5, min_samples_leaf=5,
-    max_depth=best_md, n_jobs=-1, random_state=42
+_sc_final = StandardScaler()
+X_tr_final = _sc_final.fit_transform(_df_tr_final[FINAL_FEATURE_COLS].values)
+X_ho_final = _sc_final.transform(feat_final_ho.values)
+_ridge_final_1min = Ridge(alpha=ridge_final_spec['alpha'])
+_ridge_final_1min.fit(X_tr_final, y_full.loc[train_r1r4_idx].values)
+
+preds_final_1min = _ridge_final_1min.predict(X_ho_final)
+
+# ── Evaluate ──────────────────────────────────────────────────────────────────
+rmse_final_min = np.sqrt(mean_squared_error(target_final_ho, preds_final_1min))
+r2_final_min   = r2_score(target_final_ho, preds_final_1min)
+exc_final_min  = (
+    np.mean((preds_final_1min > EXCEEDANCE_THRESHOLD) & (target_final_ho > EXCEEDANCE_THRESHOLD))
+    / max(np.mean(target_final_ho > EXCEEDANCE_THRESHOLD), 1e-9)
 )
-_rf_A.fit(_df_tr_A[FEATURE_COLS_RF_NO_IRON].values, y_full.loc[train_r1r4_idx].values,
-          sample_weight=_sw_A)
 
-preds_A = _rf_A.predict(feat_A_ho.values)
+preds_final_hr  = pd.Series(preds_final_1min, index=feat_final_ho.index).resample('h').mean()
+target_final_hr = target_1min.reindex(feat_final_ho.index).resample('h').first()
+idx_final       = preds_final_hr.index.intersection(target_final_hr.dropna().index)
+rmse_final_hr   = np.sqrt(mean_squared_error(target_final_hr.loc[idx_final], preds_final_hr.loc[idx_final]))
+r2_final_hr     = r2_score(target_final_hr.loc[idx_final], preds_final_hr.loc[idx_final])
+exc_final_hr    = (
+    np.mean((preds_final_hr.loc[idx_final] > EXCEEDANCE_THRESHOLD)
+            & (target_final_hr.loc[idx_final] > EXCEEDANCE_THRESHOLD))
+    / max(np.mean(target_final_hr.loc[idx_final] > EXCEEDANCE_THRESHOLD), 1e-9)
+)
 
-# ── 5. Evaluate ───────────────────────────────────────────────────────────────
-# Minute-level metrics
-rmse_A_min = np.sqrt(mean_squared_error(target_A_ho, preds_A))
-r2_A_min   = r2_score(target_A_ho, preds_A)
-exc_A_min  = (np.mean((preds_A > EXCEEDANCE_THRESHOLD) & (target_A_ho > EXCEEDANCE_THRESHOLD))
-              / max(np.mean(target_A_ho > EXCEEDANCE_THRESHOLD), 1e-9))
+print("\n── Q1: rolling 60-min soft sensor, final Ridge ──")
+print(f"  Minute-level : RMSE={rmse_final_min:.4f}  R²={r2_final_min:.4f}  "
+      f"Exc.recall={exc_final_min:.2%}  n={len(preds_final_1min):,}")
+print(f"  Hourly-agg'd : RMSE={rmse_final_hr:.4f}  R²={r2_final_hr:.4f}  "
+      f"Exc.recall={exc_final_hr:.2%}  n={len(idx_final)}")
 
-# Hourly-aggregated: mean of 60 per-minute predictions vs hourly target
-preds_A_hr  = pd.Series(preds_A, index=feat_A_ho.index).resample('h').mean()
-target_A_hr = target_1min.reindex(feat_A_ho.index).resample('h').first()
-idx_A       = preds_A_hr.index.intersection(target_A_hr.dropna().index)
-rmse_A_hr   = np.sqrt(mean_squared_error(target_A_hr.loc[idx_A], preds_A_hr.loc[idx_A]))
-r2_A_hr     = r2_score(target_A_hr.loc[idx_A], preds_A_hr.loc[idx_A])
-exc_A_hr    = (np.mean((preds_A_hr.loc[idx_A] > EXCEEDANCE_THRESHOLD)
-                       & (target_A_hr.loc[idx_A] > EXCEEDANCE_THRESHOLD))
-               / max(np.mean(target_A_hr.loc[idx_A] > EXCEEDANCE_THRESHOLD), 1e-9))
-
-print("\n── Q1: rolling 60-min soft sensor, RF (no iron_conc_t2) ──")
-print(f"  Minute-level : RMSE={rmse_A_min:.4f}  R²={r2_A_min:.4f}  "
-      f"Exc.recall={exc_A_min:.2%}  n={len(preds_A):,}")
-print(f"  Hourly-agg'd : RMSE={rmse_A_hr:.4f}  R²={r2_A_hr:.4f}  "
-      f"Exc.recall={exc_A_hr:.2%}  n={len(idx_A)}")
-print(f"  Baseline h=0 : RMSE=0.8729 R²=0.4424  Exc.recall=40.74%  Within±0.5pp=49.77%  n=432")
-
-# ── 6. Plot: per-minute predictions vs hourly ground truth ────────────────────
 _plot_start = pd.Timestamp('2017-08-23')
 _plot_end   = pd.Timestamp('2017-09-06')
 
 fig, ax = plt.subplots(figsize=(14, 4))
 
-preds_s = pd.Series(preds_A, index=feat_A_ho.index)
-mask    = (preds_s.index >= _plot_start) & (preds_s.index <= _plot_end)
-ax.plot(preds_s.index[mask], preds_s[mask],
-        alpha=0.4, lw=0.6, color='tab:orange',
-        label='Soft sensor (per-minute, RF no iron_conc_t2)')
+preds_final_s = pd.Series(preds_final_1min, index=feat_final_ho.index)
+mask_final = (preds_final_s.index >= _plot_start) & (preds_final_s.index <= _plot_end)
+ax.plot(preds_final_s.index[mask_final], preds_final_s[mask_final],
+        alpha=0.45, lw=0.6, color='tab:blue',
+        label='Soft sensor (per-minute, final Ridge)')
 tgt_mask = (target.index >= _plot_start) & (target.index <= _plot_end)
 ax.step(target.index[tgt_mask], target.loc[tgt_mask], where='post',
         color='black', lw=1.3, label='Hourly ground truth')
@@ -4552,139 +4456,112 @@ ax.axhline(EXCEEDANCE_THRESHOLD, color='red', lw=0.8, ls='--', alpha=0.6,
            label=f'Threshold ({EXCEEDANCE_THRESHOLD}%)')
 ax.set_ylabel('% Silica Concentrate')
 ax.set_xlabel('Date')
-ax.set_title('Q1 — per-minute soft sensor vs hourly ground truth (R5 holdout)')
+ax.set_title('Q1 — per-minute soft sensor vs hourly ground truth (final Ridge, R5 holdout)')
 ax.legend(fontsize=9)
 ax.grid(True, alpha=0.3)
 plt.tight_layout()
 plt.show()
+
 # %% [markdown]
-'''
-# Option A — Summary
+# ---
+# ## Phase 11 — Step 10: Final Ridge interpretation
+# Interpret the frozen final Ridge model using:
+# - standardised coefficients fit on all R1–R4 training rows
+# - holdout contribution magnitudes (`z * coef`) on R5
+# This keeps the interpretation aligned with the actual deployed model.
 
-## How it works
-
-- The model is still the hourly-trained RF.
-- Raw sensor data arrives every 20 seconds, but it is first collapsed to 1-minute values.
-- At each minute, the system looks back over the last 60 minutes and computes hourly-style features such as rolling means and selected stds.
-- Hourly-only features, like safe lagged lab values and flags, are forward-filled from the last closed hour.
-- That gives one feature vector per minute, which is fed into the RF to produce one prediction per minute.
-
-So Option A is:
-
-> **rolling 60-minute summary → 1 prediction each minute**
-
-Not:
-
-> 1 prediction per 20-second row → then average later
-
----
-
-## How the metrics are computed
-
-There are two score types:
-
-- **Minute-level:** each minute prediction is compared with the hourly target repeated across that hour.
-- **Hourly-aggregated:** the 60 minute predictions inside each hour are averaged, then compared with the true hourly target.
-
-The hourly-aggregated metrics are the fairest comparison with the original hourly RF.
-
----
-
-## Main strengths
-
-- Very simple and deployable.
-- Reuses the hourly model.
-- Keeps the input representation close to what the model saw in training.
-- Gives engineers a live estimate every minute instead of waiting for the lab cycle.
-
----
-
-## Main weaknesses / limitations
-
-- It does not create a true minute-resolution target; it gives a minute-updated estimate of the hourly-aligned target.
-- Minute-level metrics are based on the same hourly truth repeated many times.
-- The 60-minute window makes predictions smoother, but also slower to react.
-- RF still tends to under-hit spikes.
-
----
-
-## Potential improvements
-
-- Evaluate early-warning value, not just RMSE: time to detect bad hours, first threshold crossing, false alarms.
-- Compare with simpler baselines like last known lab value or previous hour prediction.
-- Try other rolling windows like 30, 45, or 90 minutes.
-- Try models that handle extremes better than RF, weighted/quantile approaches.
-
----
-
-## Bottom line
-
-Option A is a credible minute-updated soft sensor for the hourly silica target. Its value is **faster feedback**, not true minute-level ground truth prediction.
-'''
-# %% [markdown]
-# ── Step 21 — Model interpretation: SHAP on RF (no iron_conc_t2, R5 holdout) ──
-# Goal: confirm/challenge the causal story from EDA using SHAP values
-#   - beeswarm: ranked feature importance + direction
-#   - dependence plots: target_t2 (AR persistence), ph (R5 structural break),
-#     amina (check sign confusion from operator-response artifact)
 # %%
-# Build holdout feature matrix (same imputation as training)
-_, feat_ho_imp = _impute_train_apply(
+# Refit the final Ridge on all R1–R4 rows with explicit scaler access
+_df_tr_interp, _df_ho_interp = _impute_train_apply(
     feat_base.loc[train_r1r4_idx], feat_base.loc[holdout_idx], IMPUTE_COLS
 )
-X_ho = feat_ho_imp[FEATURE_COLS_RF_NO_IRON].values
-feat_names = FEATURE_COLS_RF_NO_IRON
 
-# SHAP TreeExplainer — use the rf trained without iron_conc_t2
-explainer  = shap.TreeExplainer(_rf_A)
-shap_vals  = explainer.shap_values(X_ho)          # shape (n_holdout, n_features)
-shap_df    = pd.DataFrame(shap_vals, columns=feat_names, index=feat_ho_imp.index)
+_sc_interp = StandardScaler()
+X_tr_interp = _sc_interp.fit_transform(_df_tr_interp[FINAL_FEATURE_COLS].values)
+X_ho_interp = _sc_interp.transform(_df_ho_interp[FINAL_FEATURE_COLS].values)
+y_tr_interp = y_full.loc[train_r1r4_idx].values
 
-# ── Plot 1: beeswarm (mean |SHAP| ranking + direction) ─────────────────────
-shap.summary_plot(
-    shap_vals, X_ho,
-    feature_names=feat_names,
-    max_display=20,
-    show=False
+ridge_final_interp = Ridge(alpha=ridge_final_spec['alpha'])
+ridge_final_interp.fit(X_tr_interp, y_tr_interp)
+
+# ── 1. Standardised coefficient table ─────────────────────────────────────────
+coef_final = pd.Series(
+    ridge_final_interp.coef_,
+    index=FINAL_FEATURE_COLS,
+    name='coef'
+).sort_values(key=np.abs, ascending=False)
+
+coef_summary_df = pd.DataFrame({
+    'coef': coef_final,
+    'abs_coef': coef_final.abs(),
+    'direction': np.where(coef_final > 0, 'increases prediction', 'decreases prediction'),
+})
+
+print("\n── Final Ridge: standardised coefficients ──")
+print(coef_summary_df.to_string(float_format=lambda x: f'{x:.4f}'))
+
+fig, ax = plt.subplots(figsize=(8, 5.5))
+coef_final.sort_values().plot.barh(
+    ax=ax,
+    color=['tab:red' if v < 0 else 'tab:blue' for v in coef_final.sort_values().values]
 )
-plt.title('SHAP beeswarm — RF (no iron_conc_t2), R5 holdout', fontsize=12)
+ax.set_xlabel('Standardised coefficient')
+ax.set_title('Final Ridge — coefficient importance and direction')
 plt.tight_layout()
 plt.show()
 
-# ── Plot 2: dependence plots — 7 features, 2-row layout ───────────────────
-_dep_feats = ['target_t2', 'ph', 'amina', 'air_mean', 'level_mean', 'ore_flow', 'starch']
-fig, axes = plt.subplots(2, 4, figsize=(20, 8))
-axes_flat = axes.flatten()
+# ── 2. Holdout contribution table: z * coef ───────────────────────────────────
+contrib_ho_df = pd.DataFrame(
+    X_ho_interp * ridge_final_interp.coef_,
+    index=_df_ho_interp.index,
+    columns=FINAL_FEATURE_COLS,
+)
 
-for ax, feat in zip(axes_flat, _dep_feats):
-    idx = feat_names.index(feat)
-    ax.scatter(X_ho[:, idx], shap_vals[:, idx], alpha=0.3, s=8, color='steelblue')
-    ax.axhline(0, color='black', linewidth=0.8, linestyle='--')
-    ax.set_xlabel(feat)
-    ax.set_ylabel('SHAP value')
-    ax.set_title(f'SHAP dependence: {feat}')
+mean_abs_contrib = contrib_ho_df.abs().mean().sort_values(ascending=False)
+mean_signed_contrib = contrib_ho_df.mean().reindex(mean_abs_contrib.index)
 
-axes_flat[-1].set_visible(False)  # hide empty 8th panel
+holdout_contrib_summary_df = pd.DataFrame({
+    'mean_abs_contribution': mean_abs_contrib,
+    'mean_signed_contribution': mean_signed_contrib,
+})
 
-plt.suptitle('SHAP dependence plots — RF (no iron_conc_t2), R5 holdout', fontsize=13)
+print("\n── Final Ridge: mean absolute holdout contributions (R5) ──")
+print(holdout_contrib_summary_df.to_string(float_format=lambda x: f'{x:.4f}'))
+
+fig, ax = plt.subplots(figsize=(8, 5.5))
+mean_abs_contrib.sort_values().plot.barh(ax=ax, color='steelblue')
+ax.set_xlabel('Mean |z * coef| on R5')
+ax.set_title('Final Ridge — holdout contribution magnitude')
 plt.tight_layout()
 plt.show()
 
-# ── Mean |SHAP| table (top 15) ─────────────────────────────────────────────
-mean_abs_shap = pd.Series(
-    np.abs(shap_vals).mean(axis=0), index=feat_names
-).sort_values(ascending=False)
-print("\nTop 15 features by mean |SHAP|:")
-print(mean_abs_shap.head(15).to_string())
-# %% [markdown]
-#The SHAP results show that the RF is mainly an autoregressive model: `target_t2` overwhelmingly drives predictions, with smaller contextual corrections from the remaining features. 
-# Its dependence plot is nearly linear and strongly positive, confirming that recent silica is the model’s main anchor. `n_flags` behaves like an abnormal-state indicator, while `air_mean` 
-# looks more like an implicit regime proxy than a clean process lever: rare lower-air setpoints push predictions up, whereas the dense 300–310 band is mostly slightly negative. 
-# `ph` shows a clear monotone negative association with predicted silica in R5, which is directionally consistent with process intuition, but not causal proof. 
-# `amina` shows the opposite of the simple expected intervention direction, with a threshold-like positive effect above roughly 500, consistent with operator-response confounding. 
-# `level_mean` also shows a threshold pattern, with very low levels pushing predictions up and typical or higher levels being mostly neutral to negative.
-#  `ore_flow` is weak and non-monotonic, so it is better interpreted as operating-context information than a stable directional driver, and `starch` is similarly nonlinear and likely confounded, with low-to-moderate values pushing up and mid-range values pushing down. 
-# Overall, the model behaves more like a state-tracking forecaster with regime-sensitive corrections than a process-causal model.
+# ── 3. Predicted decomposition for holdout examples ───────────────────────────
+intercept_final = float(ridge_final_interp.intercept_)
+preds_ho_interp = ridge_final_interp.predict(X_ho_interp)
+
+example_idx = pd.Index([
+    contrib_ho_df.abs().sum(axis=1).idxmax(),           # largest total signal
+    y_holdout_aligned.idxmax(),                         # worst true silica hour
+    y_holdout_aligned.sort_values(ascending=False).index[min(9, len(y_holdout_aligned)-1)],  # another high hour
+]).unique()
+
+example_rows = []
+for ts in example_idx:
+    row = contrib_ho_df.loc[ts].sort_values(key=np.abs, ascending=False)
+    top_terms = row.head(5)
+    example_rows.append(pd.DataFrame({
+        'timestamp': ts,
+        'feature': top_terms.index,
+        'contribution': top_terms.values,
+        'actual_silica': y_holdout_aligned.loc[ts],
+        'predicted_silica': preds_ho_interp[_df_ho_interp.index.get_loc(ts)],
+        'intercept': intercept_final,
+    }))
+
+ridge_example_explanations_df = pd.concat(example_rows, ignore_index=True)
+
+print("\n── Final Ridge: top contribution terms for selected holdout hours ──")
+print(ridge_example_explanations_df.to_string(index=False, float_format=lambda x: f'{x:.4f}'))
 
 
 # %%
@@ -5038,12 +4915,12 @@ _save(fig, 'plot_05_cv_diagram')
 
 
 # ════════════════════════════════════════════════════════════
-# PLOT 6 — SHAP importance bar chart (production model)
+# PLOT 6 — Final Ridge holdout contribution magnitude
 # ════════════════════════════════════════════════════════════
 
 _FEAT_PT = {
     'target_t2':        'Sílica  (t−2h)',
-    'n_flags':          'Anomalias simultâneas',
+    'online_n_flags':   'Anomalias online simultâneas',
     'air_mean':         'Fluxo de ar médio',
     'amina':            'Amina',
     'ph':               'pH da polpa',
@@ -5060,87 +4937,80 @@ _FEAT_PT = {
     'sf_x_air':         'SF × Fluxo de ar',
     'sf_x_level':       'SF × Nível',
     'sf_frozen':        'Sensor SF congelado',
-    'is_process_event': 'Evento de processo',
     'col05_air_std':    'Variação ar  Col.05',
+    'level_std_01':     'Variação nível Col.01',
+    'level_std_03':     'Variação nível Col.03',
+    'level_std_06':     'Variação nível Col.06',
+    'level_std_07':     'Variação nível Col.07',
 }
-_SHAP_COL = {
-    'target_t2':  _BLUE,
-    'n_flags':    _ORANGE,
-    'ph':         _GREEN,
-    'level_mean': _GREEN,
-    'air_mean':   '#7ec8e3',
-    'amina':      _YELLOW,
-    'amina_lag1': _YELLOW,
-    'starch':     _YELLOW,
-    'starch_lag1': _YELLOW,
-}
-_DEF_COL = '#7986cb'
 
-_top = mean_abs_shap.head(10)
-_labels = [_FEAT_PT.get(f, f) for f in _top.index]
-_colors = [_SHAP_COL.get(f, _DEF_COL) for f in _top.index]
+_contrib_top = holdout_contrib_summary_df.head(10).copy()
+_labels = [_FEAT_PT.get(f, f) for f in _contrib_top.index]
+_bar_colors = [
+    _BLUE if coef_final.loc[f] >= 0 else '#d65f5f'
+    for f in _contrib_top.index
+]
 
 fig = _fig(11, 7)
 ax  = fig.add_subplot(111)
 fig.subplots_adjust(left=0.32, right=0.95, top=0.88, bottom=0.10)
 
-_bars = ax.barh(range(len(_top)), _top.values[::-1],
-                color=_colors[::-1], alpha=0.88,
+_bars = ax.barh(range(len(_contrib_top)),
+                _contrib_top['mean_abs_contribution'].values[::-1],
+                color=_bar_colors[::-1], alpha=0.90,
                 height=0.62, zorder=2)
 
 # Value labels at end of each bar
-for _i, (_bar, _v) in enumerate(zip(_bars, _top.values[::-1])):
+for _i, (_bar, _v) in enumerate(zip(_bars, _contrib_top['mean_abs_contribution'].values[::-1])):
     ax.text(_v + 0.002, _i, f'{_v:.3f}',
             color=_TEXT, fontsize=10, va='center')
 
-ax.set_yticks(range(len(_top)))
+ax.set_yticks(range(len(_contrib_top)))
 ax.set_yticklabels(_labels[::-1], color=_TEXT, fontsize=11)
-ax.set_xlabel('Importância média  |SHAP|', color=_TEXT, fontsize=12, labelpad=6)
+ax.set_xlabel('Contribuição média  |z × coef| no holdout (R5)',
+              color=_TEXT, fontsize=12, labelpad=6)
 
-# Legend for signal types
+# Legend for contribution direction
 leg_els = [
-    Patch(color=_BLUE,   alpha=0.88, label='Memória do processo'),
-    Patch(color=_GREEN,  alpha=0.88, label='Sinal causal limpo'),
-    Patch(color=_ORANGE, alpha=0.88, label='Distúrbio do processo'),
-    Patch(color=_YELLOW, alpha=0.88, label='Confundido (feedback)'),
-    Patch(color=_DEF_COL,alpha=0.88, label='Outras variáveis'),
+    Patch(color=_BLUE, alpha=0.90, label='Contribuição média positiva'),
+    Patch(color='#d65f5f', alpha=0.90, label='Contribuição média negativa'),
 ]
 ax.legend(handles=leg_els, loc='lower right',
           facecolor=_AX_BG, edgecolor=_SPINE,
           labelcolor=_TEXT, fontsize=9.5)
 
 _ax_style(ax)
-ax.set_xlim(0, _top.values.max() * 1.18)
-fig.suptitle('O Que o Modelo Aprendeu — Importância das Variáveis (SHAP)',
+ax.set_xlim(0, _contrib_top['mean_abs_contribution'].max() * 1.18)
+fig.suptitle('Contribuição das Variáveis no Holdout (Ridge Final)',
              color=_TEXT, fontsize=14, y=0.97)
-_save(fig, 'plot_06_shap')
+_save(fig, 'plot_06_importance')
 
 
 # ════════════════════════════════════════════════════════════
 # PLOT 7 — Horizon sweep: RMSE + exceedance recall by h
 # ════════════════════════════════════════════════════════════
 
-_hdf = horizon_df.loc[0:3].copy()  # h = 0..3
+_hdf = ridge_horizon_df.loc[0:3].copy()  # h = 0..3
 
 fig = _fig(11, 5)
 ax1 = fig.add_subplot(111)
 fig.subplots_adjust(left=0.09, right=0.88, top=0.88, bottom=0.13)
 ax2 = ax1.twinx()
 
-_l1, = ax1.plot(_hdf.index, _hdf['rmse_rf'],
+_l1, = ax1.plot(_hdf.index, _hdf['rmse_ridge'],
                 color=_ORANGE, linewidth=2.5, marker='o',
                 markersize=8, markerfacecolor=_ORANGE,
                 zorder=3, label='Erro médio (RMSE)')
-_l2, = ax2.plot(_hdf.index, _hdf['exc_rf'] * 100,
+_l2, = ax2.plot(_hdf.index, _hdf['exc_ridge'] * 100,
                 color=_GREEN, linewidth=2.5, marker='s',
                 markersize=8, markerfacecolor=_GREEN,
                 zorder=3, label='Crises detectadas (%)')
 
 # Shade h > 2 as "unreliable zone"
-ax1.axvspan(2.5, 3.5, alpha=0.12, color=_ORANGE, zorder=0)
-ax1.text(3.0, _hdf['rmse_rf'].max() * 0.98,
+ax1.axvspan(2.5, 3.5, alpha=0.12, color='#e05252', zorder=0)
+ax1.text(3.0, _hdf['rmse_ridge'].max() * 0.98,
          'Precisão\ninsuficiente',
-         color=_ORANGE, fontsize=9.5, ha='center', va='top', alpha=0.8)
+         color='#e05252', fontsize=9.5, ha='center', va='top', alpha=0.8)
 
 # Mark h=2 as practical horizon
 ax1.axvline(2, color=_WHITE, linewidth=1.2, linestyle='--', alpha=0.6, zorder=4)
@@ -5154,9 +5024,9 @@ ax1.text(2.03, 0.1, 'Horizonte\nprático',
 
 # Value labels
 for _h, _row in _hdf.iterrows():
-    ax1.text(_h, _row['rmse_rf'] + 0.008, f'{_row["rmse_rf"]:.2f}',
+    ax1.text(_h, _row['rmse_ridge'] + 0.008, f'{_row["rmse_ridge"]:.2f}',
              color=_ORANGE, fontsize=9.5, ha='center', va='bottom')
-    ax2.text(_h, _row['exc_rf'] * 100 + 0.8, f'{_row["exc_rf"]*100:.0f}%',
+    ax2.text(_h, _row['exc_ridge'] * 100 + 0.8, f'{_row["exc_ridge"]*100:.0f}%',
              color=_GREEN, fontsize=9.5, ha='center', va='bottom')
 
 ax1.set_xlabel('Horas de antecedência (horizonte de previsão)',
@@ -5188,6 +5058,40 @@ ax1.legend(lines, [l.get_label() for l in lines],
 fig.suptitle('Com Quanto de Antecedência Podemos Prever? — Horizonte Prático: 2 horas',
              color=_TEXT, fontsize=13, y=0.97)
 _save(fig, 'plot_07_horizon')
+
+
+# ════════════════════════════════════════════════════════════
+# PLOT 8 — Q1 operational view: soft sensor now vs lab confirmation +2h
+# ════════════════════════════════════════════════════════════
+
+_q1_start = pd.Timestamp('2017-08-23')
+_q1_end   = pd.Timestamp('2017-09-06')
+
+_pred_q1 = preds_final_s.loc[_q1_start:_q1_end].copy()
+_lab_q1 = target.loc[_q1_start:_q1_end].copy()
+_lab_q1_shifted = _lab_q1.shift(freq='2h')
+
+fig = _fig(16, 5)
+ax  = fig.add_subplot(111)
+fig.subplots_adjust(left=0.06, right=0.97, top=0.88, bottom=0.12)
+
+ax.fill_between(_pred_q1.index, _pred_q1.values,
+                alpha=0.07, color=_BLUE, zorder=1)
+ax.plot(_pred_q1.index, _pred_q1.values,
+        color='#4da3ff', alpha=0.82, linewidth=1.25, zorder=3,
+        label='Soft sensor em tempo real')
+ax.step(_lab_q1_shifted.index, _lab_q1_shifted.values, where='post',
+        color='#f2f2f2', alpha=0.72, linewidth=1.6, zorder=4,
+        label='Laboratório disponível ~2h depois')
+ax.axhline(EXCEEDANCE_THRESHOLD, color=_ORANGE, linewidth=1.5, linestyle='--',
+           zorder=5, alpha=0.85, label='Limiar de crise (3.5%)')
+
+_ax_style(ax, ylabel='% Sílica no Concentrado', datefmt=True)
+ax.set_ylim(0, max(float(_pred_q1.quantile(0.999)), float(_lab_q1.quantile(0.999))) * 1.18)
+_leg(ax, loc='upper left')
+fig.suptitle('Soft Sensor Online — Estima Agora o Que o Laboratório Confirma ~2h Depois',
+             color=_TEXT, fontsize=14, y=0.98)
+_save(fig, 'plot_08_q1_soft_sensor')
 
 print('\n── All presentation plots saved ────────────────────────')
 
